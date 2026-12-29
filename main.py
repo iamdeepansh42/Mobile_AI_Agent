@@ -11,29 +11,46 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-from agent import KNOWN_APPS, Agent, Gemini, ModelError
-from schemas import Decision
-from tools import Android, DeviceError, Screen
+from agent import KNOWN_APPS, Agent
+from prompts import Gemini, ModelError
+from schemas import Decision, Result, Screen
+from tools import Android, DeviceError
 
 DEFAULT_ADB = r"C:\Users\DELL\Downloads\platform-tools-latest-windows\platform-tools\adb.exe"
 
 
 def approve(step: Decision, screen: Screen) -> bool:
-    
-    details = {"action": step.action, **step.arguments(), "expected": step.expected}
+    """Escape text supplied by the model or phone before showing it in the terminal."""
+    print("\nCheck the phone before approving this action.")
     if step.action in {"tap", "swipe"}:
-        details["start_pixel"] = screen.pixel(step.x, step.y)
-        details["target"] = screen.target(step)
-        if step.action == "tap" and (details["target"] or {}).get("install"):
-            print("INSTALL requested. Verify the app name and publisher on the phone.")
-    if step.action == "swipe":
-        details["end_pixel"] = screen.pixel(step.end_x, step.end_y)
-    print("\nCheck the phone before approving this one action.")
-    print(json.dumps(details, indent=2, ensure_ascii=True))
+        target = screen.target(step) or {}
+        path = str(screen.pixel(step.x, step.y))
+        if step.action == "swipe":
+            path += f" to {screen.pixel(step.end_x, step.end_y)}"
+        print(f"{step.action.upper()} at {path}")
+        details = {k: target[k] for k in ("package", "label", "id") if target.get(k)}
+        print("Target", json.dumps(details) if details else "Unknown")
+        if target.get("install"):
+            print("INSTALL - verify title and publisher", json.dumps(target.get("listing")))
+        elif target.get("result_header"):
+            print("Listing", json.dumps(target["result_header"]))
+    else:
+        args = step.arguments()
+        print(step.action.upper(), json.dumps(args) if args else "")
+    print("Expected", json.dumps(step.expected))
     reply = input("Type yes to proceed, anything else to stop: ")
     return reply.strip().lower() == "yes"
 
-#Loading the configuration, taking user input, and setting up the Android device.
+
+def report(result: Result) -> int:
+    status = "SUCCESS" if result.success else "FAILED"
+    safe = "".join(c for c in result.message if c.isprintable() or c == "\n")
+    print(f"{status} ({result.actions} actions) {safe}")
+    if result.success:
+        print("Task has completed successfully.")
+    return 0 if result.success else 1
+
+
 def main() -> int:
     load_dotenv(Path(__file__).with_name(".env"), encoding="utf-8-sig")
     parser = argparse.ArgumentParser(description="Run one Android task with Gemini.")
@@ -65,17 +82,14 @@ def main() -> int:
         parser.error("Provide a nonempty task.")
     options = types.HttpOptions(timeout=45_000, retry_options=types.HttpRetryOptions(attempts=1))
     with genai.Client(api_key=key, http_options=options) as client:
-        result = Agent(phone, Gemini(client, model), approve, args.max_actions).run(task)
-    status = "SUCCESS" if result.success else "FAILED"
-    safe = "".join(c for c in result.message if c.isprintable() or c == "\n")
-    print(f"{status} ({result.actions} actions) {safe}")
-    return 0 if result.success else 1
+        agent = Agent(phone, Gemini(client, model), approve, args.max_actions)
+        return report(agent.run(task))
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(message)s",
                         datefmt="%H:%M:%S")
-    for name in ("agent", "tools"):
+    for name in ("agent", "calculator", "prompts", "tools"):
         logging.getLogger(name).setLevel(logging.INFO)
     sys.stdout.reconfigure(errors="backslashreplace")
     try:
@@ -85,5 +99,4 @@ if __name__ == "__main__":
     except (DeviceError, ModelError) as exc:
         sys.exit(f"FAILED: {exc}")
     except Exception as exc:
-        
         sys.exit(f"FAILED: Unexpected {type(exc).__name__}. Check configuration and dependencies.")

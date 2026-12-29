@@ -1,89 +1,18 @@
-"""Observe, decide, act and verify with bounded retries and human oversight."""
+"""Decide, validate, approve, act and verify on a fresh screen."""
 
-import json
 import logging
 import re
 import time
 from dataclasses import dataclass
 from typing import Callable
 
-import httpx
-from google import genai
-from google.genai import errors, types
-from pydantic import ValidationError
-
-import prompts
-from schemas import Decision, Verdict
-from tools import PLAY_STORE, Android, Screen
+from calculator import CALCULATOR, calculator_key, calculator_state, is_keypad_tap, protect_input
+from prompts import Gemini, ModelError, requested_app
+from schemas import PLAY_STORE, SEARCH_LABELS, TAB_LABELS, Decision, Result, Screen
+from tools import Android
 
 log = logging.getLogger(__name__)
-CALCULATOR = "com.android.calculator2"
 KNOWN_APPS = {CALCULATOR, "com.android.settings", "com.android.chrome", PLAY_STORE}
-
-
-class ModelError(RuntimeError):
-    pass
-
-
-class Gemini:
-    def __init__(self, client: genai.Client, model: str):
-        self.client = client
-        self.model = model
-
-    def ask(self, task: str, screen: Screen, history: list, remaining: int,
-            apps: list[str], candidate: str | None = None) -> Decision | Verdict:
-        for node in screen.nodes:
-            if "password" in node["flags"] or (
-                node["package"] == "com.android.systemui"
-                and node["id"].startswith(("keyguard", "lockscreen"))
-            ):
-                raise ModelError("Lock screen or password field detected. Screen withheld.")
-        schema = Verdict if candidate is not None else Decision
-        context = {
-            "task": task, "actions_remaining": remaining,
-            "known_installed_apps": apps, "recent_attempts": history[-12:],
-            
-            "visible_nodes": [{k: v for k, v in node.items() if k != "bounds"}
-                              for node in screen.nodes[:100]],
-        }
-        if candidate is not None:
-            context["proposed_answer"] = candidate
-        elif control := store_search_control(task, screen):
-            context["store_search_control"] = {
-                "label": control["label"], "center": control["center"],
-            }
-        json_schema = schema.model_json_schema()
-        for field in json_schema["properties"].values():
-            field.pop("default", None)
-        config = types.GenerateContentConfig(
-            system_instruction=prompts.VERIFY if candidate is not None else prompts.PLAN,
-            response_mime_type="application/json",
-            response_json_schema=json_schema,
-        )
-        image = types.Part.from_bytes(data=screen.png, mime_type="image/png")
-        for attempt in range(3):
-            try:
-                response = self.client.models.generate_content(
-                    model=self.model, config=config, contents=[json.dumps(context), image]
-                )
-                return schema.model_validate_json(response.text or "")
-            except ValidationError:
-                # Never feed raw exception text (which may contain screen data) back.
-                context["correction"] = (
-                    "Return valid JSON with only arguments required by this action, "
-                    "integer coordinates in 0..1000 and concise nonempty summaries."
-                )
-                reason = "Gemini returned an empty or invalid decision."
-            except errors.APIError as exc:
-                reason = f"Gemini API error {exc.code}. Check key, model and quota."
-                if exc.code not in {408, 429, 500, 502, 503, 504}:
-                    raise ModelError(reason) from None
-            except (httpx.TransportError, TimeoutError, ConnectionError):
-                reason = "Gemini connection failed or timed out."
-            if attempt < 2:
-                log.warning("%s Retrying.", reason)
-                time.sleep(2 ** attempt)
-        raise ModelError(reason)
 
 
 def needs_approval(step: Decision, screen: Screen) -> bool:
@@ -94,109 +23,146 @@ def needs_approval(step: Decision, screen: Screen) -> bool:
         return False
     if step.action == "launch":
         return step.package not in KNOWN_APPS
-    if step.action == "tap":
-        node = screen.target(step)
-        if (node and node["package"] == CALCULATOR and "clickable" in node["flags"]
-                and node["center"] == [step.x, step.y] and "disabled" not in node["flags"]):
-            return not re.fullmatch(r"digit_[0-9]|op_(add|sub|div|mul|pct)|dec_point|eq", node["id"])
-    return True
+    return not is_keypad_tap(screen, step)
 
 
-def store_search_control(task: str, screen: Screen) -> dict | None:
-    """Find a unique enabled Search tab or empty search box on this screen."""
-    if not re.search(r"\b(install|download|search)\b", task, re.I):
-        return None
-    if not screen.in_store() or screen.focused_field():
-        return None
-    controls = [n for n in screen.nodes if n["package"] == PLAY_STORE
-                and "clickable" in n["flags"] and "disabled" not in n["flags"]]
-    if any(n.get("listing") for n in controls):
-        return None
-    tabs = [n for n in controls if n["label"].casefold() in {"apps", "games", "books"}]
-    candidates = []
-    for node in controls:
-        label = node["label"].casefold()
-        if label == "search":
-            # Distinguish the navigation tab from search icons in a results page.
-            if not any(tab["center"][1] == node["center"][1] for tab in tabs):
-                continue
-        elif label not in {"search apps & games", "search apps and games"}:
-            continue
-        if not node.get("install") and "selected" not in node["flags"]:
-            candidates.append(node)
-    if len(candidates) != 1:
-        return None
-    return candidates[0]
-
-
-def search_proposal(task: str, screen: Screen) -> Decision | None:
-    """A blocked tap may be replaced only by a separately approved Search proposal."""
-    control = store_search_control(task, screen)
+def _propose_tap(task: str, screen: Screen, control: dict | None, expected: str) -> Decision | None:
     if not control:
         return None
     x, y = control["center"]
     proposal = Decision(action="tap", x=x, y=y, sensitive=True,
-                        observation="A labeled Play Store search control is visible.",
-                        expected="Open Play Store search to find the requested app.")
-    # Never select a nested or overlapping control by accident.
-    if screen.target(proposal) != control or store_blocker(task, proposal, screen):
+                        observation="A matching Play Store control is visible.", expected=expected)
+    if screen.target(proposal) == control and not store_blocker(task, proposal, screen):
+        return proposal
+    return None
+
+
+def search_proposal(task: str, screen: Screen) -> Decision | None:
+    """A blocked tap may be replaced only by a separately approved Search proposal."""
+    return _propose_tap(task, screen, screen.search_control(task), "Open Play Store search.")
+
+
+def _check_query(step: Decision, field: dict | None, name: str | None) -> str | None:
+    if not field:
+        return "No focused search field. Select the labeled search box first."
+    if not name:
         return None
-    return proposal
+    current = field["label"].strip().casefold()
+    if step.action == "enter":
+        if current != name.casefold():
+            return "Search field contains a different query. Search by exact app name."
+    elif step.text.casefold() != name.casefold() or (current and current not in SEARCH_LABELS):
+        return "Typing would append to an existing query or use the wrong app name."
+    return None
 
 
 def store_blocker(task: str, step: Decision, screen: Screen) -> str | None:
     """Reject ambiguous Play Store proposals before requesting approval."""
-    if not screen.nodes and step.action in {"tap", "type", "enter"} and re.search(
-        r"\b(install|download|play store)\b", task, re.I
-    ):
+    if step.action not in {"tap", "type", "enter", "store_search"}:
+        return None
+    name = requested_app(task)
+    if step.action == "store_search":
+        if not name or step.text.casefold() != name.casefold():
+            return "Play Store query must match the exact app requested."
+        if not screen.in_store() and "play store" not in task.casefold():
+            return "Open Play Store before searching."
+        if screen.matching_result(name):
+            return "The exact app result is already visible. Open its detail page."
+        return None
+    if not screen.nodes and re.search(r"\b(install|download|play store)\b", task, re.I):
         return "UI hierarchy unavailable. Wait for accessible controls before interacting."
     if not screen.in_store():
         return None
-    if step.action in {"type", "enter"} and not screen.focused_field():
-        return "No focused search field. Select the labeled search box first."
-    if step.action != "tap":
-        return None
     target = screen.target(step)
+    header = screen.matching_result(name)
+    if header and target != header and not any(n.get("listing") for n in screen.nodes):
+        return "Open the matching result by its title before considering installation."
+    if step.action in {"type", "enter"}:
+        return _check_query(step, screen.focused_field(), name)
     if (not target or target["package"] != PLAY_STORE or "disabled" in target["flags"]
             or "clickable" not in target["flags"] or not target["label"]):
         return "Unidentified Play Store control. Use the labeled Search tab or search field."
-    if target.get("install") or target["label"].casefold() == "install":
-        listing = target.get("listing")
-        if not listing or not listing.get("publisher") or not listing.get("title"):
+    label = target["label"].casefold()
+    if label.startswith("install on "):
+        return "Do not install on another device."
+    if name and target.get("result_header"):
+        return None if header == target else "No unique search result with the requested title."
+    if name and (label.startswith(("search for ", "refine search to ")) or screen.focused_field()):
+        return "Use the exact Play Store query instead of tapping suggestions through the keyboard."
+    if target.get("install") or label == "install":
+        listing = target.get("listing") or {}
+        if not listing.get("publisher") or not listing.get("title"):
             return "Install has no confirmed app header. Search by name and open the app details."
-        title = re.escape(listing["title"])
-        if not re.search(rf"(?<!\w){title}(?!\w)", task, re.I):
-            return "The listing title is missing from the task. Find the requested app by name."
-        if not re.search(r"\b(install|download)\b", task, re.I):
-            return "Installation was not requested."
+        if not name or listing["title"].casefold() != name.casefold():
+            return "The listing must match the entire requested app name, including variants."
     elif re.search(r"\b(install|download)\b", task, re.I):
-        search = store_search_control(task, screen)
+        search = screen.search_control(task)
         if search and target != search:
             return "Use the visible Play Store Search control to find the requested app."
         # On the home feed the visible Search tab is more reliable than recommendations.
-        controls = {n["label"].casefold() for n in screen.nodes
-                    if n["package"] == PLAY_STORE and "clickable" in n["flags"]}
-        on_feed = "search" in controls and bool(controls.intersection({"apps", "games", "books"}))
-        if on_feed and target["label"].casefold() not in {
-            "search", "search apps & games", "search apps and games"
-        }:
+        controls = {n["label"].casefold() for n in screen.store_controls()}
+        on_feed = "search" in controls and bool(controls & TAB_LABELS)
+        if on_feed and label not in SEARCH_LABELS:
             return "Use Play Store Search for the requested app. Skip rotating recommendations."
     return None
 
 
+def store_recovery(task: str, screen: Screen, history: list) -> Decision | None:
+    """Offer a fresh, supervised action instead of replaying a rejected input."""
+    name = requested_app(task)
+    if header := screen.matching_result(name):
+        return _propose_tap(task, screen, header, f"Open the {name} detail page to check its publisher.")
+    if control := search_proposal(task, screen):
+        return control
+    if any(n["label"].casefold() == "search" for n in screen.nodes) and not screen.focused_field():
+        return None  # Let the planner disambiguate the visible navigation controls.
+    if name and not any(h.get("action") == "store_search" for h in history):
+        return Decision(action="store_search", text=name, sensitive=True,
+                        observation="The current query or result could not be confirmed.",
+                        expected=f"Search Google Play directly for {name}. No installation.")
+    return None
+
+
+def prepare_step(task: str, step: Decision, screen: Screen, history: list,
+                 state: dict | None) -> tuple[Decision, str | None]:
+    """Resolve app-specific proposals before asking for approval."""
+    step, reason = protect_input(step, screen, state, history)
+    if reason:
+        return step, reason
+    reason = store_blocker(task, step, screen)
+    if step.action == "store_search" and any(h.get("action") == "store_search" for h in history):
+        reason = "Search already submitted. Inspect results or wait for them to load."
+    if not reason or not screen.in_store():
+        return step, reason
+
+    replacement = store_recovery(task, screen, history)
+    if not replacement:
+        return step, reason
+    log.info("Blocked %s. %s Proposing %s.", step.action, reason, replacement.action)
+    history.append({"skipped": step.action, "args": step.arguments(), "reason": reason})
+    # The proposed tap was already checked against the hierarchy in _propose_tap.
+    return replacement, None
+
+
 @dataclass
-class Result:
-    success: bool
-    actions: int
-    message: str
-
-
 class Agent:
-    def __init__(self, phone: Android, model: Gemini, approve: Callable, max_actions: int):
-        self.phone = phone
-        self.model = model
-        self.approve = approve
-        self.max_actions = max_actions
+    phone: Android
+    model: Gemini
+    approve: Callable[[Decision, Screen], bool]
+    max_actions: int
+
+    def recheck(self, task: str, step: Decision, screen: Screen, state: dict | None,
+                key: str | None) -> str | None:
+        """Make sure the approved target is still valid immediately before input."""
+        if step.action in {"packages", "wait", "store_search"}:
+            return None
+        needs_ui = key or (screen.in_store() and step.action in {"tap", "type", "enter"})
+        fresh = self.phone.observe() if needs_ui else self.phone.screenshot()
+        if key and (calculator_state(task, fresh) != state or fresh.target(step) != screen.target(step)):
+            return "Calculator input or keypad changed. Read the new display."
+        if screen.changed(fresh, step):
+            return "Screen or target changed. Recheck the control before retrying."
+        return None
 
     def run(self, task: str) -> Result:
         self.phone.connect()
@@ -226,22 +192,13 @@ class Agent:
             if not remaining:
                 return Result(False, actions, "Action limit reached without confirmation.")
 
-            reason = store_blocker(task, step, screen)
-            if reason and step.action == "tap":
-                replacement = search_proposal(task, screen)
-                if replacement:
-                    log.info("Blocked tap. %s Proposing the visible Search control.", reason)
-                    history.append({"skipped": "tap", "args": step.arguments(), "reason": reason})
-                    step = replacement
-                    reason = None
+            state = calculator_state(task, screen) if step.action == "tap" else None
+            step, reason = prepare_step(task, step, screen, history, state)
+            key = calculator_key(screen, step)
             if not reason:
                 if needs_approval(step, screen) and not self.approve(step, screen):
                     return Result(False, actions, "Approval declined. No further actions taken.")
-                if step.action not in {"packages", "wait"}:
-                    check_ui = screen.in_store() and step.action in {"tap", "type", "enter"}
-                    fresh = self.phone.observe() if check_ui else self.phone.screenshot()
-                    if screen.changed(fresh, step):
-                        reason = "Screen or target changed. Recheck the control before retrying."
+                reason = self.recheck(task, step, screen, state, key)
             if reason:
                 log.warning("Skipped %s. %s", step.action, reason)
                 history.append({"skipped": step.action, "args": step.arguments(), "reason": reason})
@@ -251,11 +208,14 @@ class Agent:
                 continue
             skipped = 0
             actions += 1
-            log.info("Action %d/%d: %s", actions, self.max_actions, step.action)
+            log.info("Action %d/%d: %s", actions, self.max_actions,
+                     f"tap Calculator {key}" if key else step.action)
             outcome = self.phone.act(step, screen)
-            history.append({"action": step.action, "args": step.arguments(),
-                            "expected": step.expected, "outcome": outcome})
+            entry = {"action": step.action, "args": step.arguments(),
+                     "expected": step.expected, "outcome": outcome}
+            if key:
+                entry.update(calculator_key=key, display_before=state)
+            history.append(entry)
             if step.action not in {"packages", "wait"}:
                 time.sleep(0.8)
-            # The next decision sees a new screen, even after the last allowed action.
         return Result(False, actions, "Replanning limit reached without verified completion.")

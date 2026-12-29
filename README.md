@@ -51,10 +51,11 @@ The agent sends a screenshot, up to 100 UI nodes and the last 12 attempts to Gem
 ```text
 Mobile_AI_Agent/
 ├── main.py           # CLI and human approval
-├── agent.py          # Agent loop, Gemini integration and guardrails
-├── tools.py          # ADB interaction and screen processing
-├── schemas.py        # Pydantic validation
-├── prompts.py        # Planning and verification prompts
+├── agent.py          # Agent loop, approval rules and Play Store safeguards
+├── calculator.py     # Checks Calculator progress against the visible formula
+├── tools.py          # ADB commands, screenshots and Android UI parsing
+├── schemas.py        # Screen model, target checks and validated decisions
+├── prompts.py        # Gemini requests, prompts, response handling and retries
 ├── test_agent.py     # Offline unit tests
 ├── requirements.txt  # Python dependencies
 ├── .gitignore
@@ -111,6 +112,11 @@ This checks ADB connectivity, installed packages and screen information locally 
 .\.venv\Scripts\python.exe main.py "Open Calculator and calculate 25 * 40"
 ```
 
+For simple two-number calculations, the agent checks the visible formula before each tap.
+It preserves matching partial input, finds the next key on the current keypad and logs its
+Android ID. Clearing unrelated input still requires approval. The agent reads and verifies
+the result on the phone. It does not evaluate the expression in Python.
+
 Other examples (run individually):
 
 ```powershell
@@ -127,6 +133,16 @@ The default action limit is 20, configurable from 1 to 100. The agent reports su
 - Detected password fields and recognized lock screens are withheld, but detection is not guaranteed.
 - Avoid banking, payments, credentials and private content. Review important results and app installation targets yourself.
 - UI layouts, device compatibility and model accuracy may affect execution. Testing on other devices is not confirmed.
+
+### Play Store searches
+
+For a request such as `Open Google Play Store, search for Instagram Lite and install Instagram Lite.`
+the agent can propose `store_search` with the complete app name. Approving it sends
+that query to Google Play and opens the results. Existing search text stays out
+of the query. The agent can select the matching two-line app title and publisher
+to open the details page. It rejects inline Install buttons without confirmed
+listing details. Review the exact app variant and publisher on the phone before
+approving a separate Install action. The checks rely on the English Play Store UI.
 
 ## Testing
 

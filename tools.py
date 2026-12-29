@@ -7,100 +7,21 @@ import shlex
 import subprocess
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from dataclasses import dataclass
+from urllib.parse import quote
 
-from PIL import Image, ImageChops, ImageStat
+from PIL import Image
 
-from schemas import PACKAGE, Decision
+from schemas import PACKAGE, PLAY_STORE, Decision, Screen
 
 log = logging.getLogger(__name__)
 LAUNCHER = ("-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER")
-PLAY_STORE = "com.android.vending"
+START = ("shell", "am", "start", "--user", "current", "-W")
 
 
 class DeviceError(RuntimeError):
     pass
-
-
-@dataclass
-class Screen:
-    size: tuple[int, int]
-    png: bytes
-    nodes: list[dict]
-
-    def pixel(self, x: int, y: int) -> tuple[int, int]:
-        """Map the full normalized frame to valid original screenshot pixels."""
-        width, height = self.size
-        return round(x * (width - 1) / 1000), round(y * (height - 1) / 1000)
-
-    def target(self, decision: Decision) -> dict | None:
-        if decision.action not in {"tap", "swipe"}:
-            return None
-        x, y = self.pixel(decision.x, decision.y)
-        hits = []
-        for node in self.nodes:
-            if "bounds" not in node:
-                if node["center"] == [decision.x, decision.y]:
-                    return node
-                continue
-            left, top, right, bottom = node["bounds"]
-            if left <= x < right and top <= y < bottom:
-                hits.append(node)
-        # Prefer the innermost interactive control. Never snap to a nearby button.
-        controls = [n for n in hits if "clickable" in n["flags"]]
-        return min(controls or hits, key=area, default=None)
-
-    def in_store(self) -> bool:
-        return any(n["package"] == PLAY_STORE for n in self.nodes)
-
-    def focused_field(self) -> dict | None:
-        return next((n for n in self.nodes if n["package"] == PLAY_STORE and "focused" in n["flags"]
-                     and "editable" in n["flags"]), None)
-
-    def changed(self, other: "Screen", decision: Decision) -> bool:
-        """Use a local visual check only when fresh UI data confirms the same control."""
-        if self.size != other.size:
-            return True
-        target = self.target(decision)
-        local = False
-        if decision.action == "tap" and self.in_store():
-            if not target:
-                return True
-            if target != other.target(decision):
-                return True
-            local = bool(target["label"] and "clickable" in target["flags"]
-                         and "disabled" not in target["flags"] and "bounds" in target)
-        elif decision.action in {"type", "enter"} and self.in_store():
-            field = self.focused_field()
-            if field is None or field != other.focused_field():
-                return True
-            target, local = field, True
-        with Image.open(io.BytesIO(self.png)) as a, Image.open(io.BytesIO(other.png)) as b:
-            if a.size != b.size:
-                return True
-            if local:
-                # Bounds are device pixels. The transmitted PNG may be smaller.
-                left, top, right, bottom = target["bounds"]
-                sx, sy = a.width / self.size[0], a.height / self.size[1]
-                box = (int(left * sx), int(top * sy), round(right * sx), round(bottom * sy))
-                if box[2] <= box[0] or box[3] <= box[1]:
-                    return True
-                diff = ImageChops.difference(a.crop(box), b.crop(box)).convert("L")
-                return ImageStat.Stat(diff).mean[0] > 4
-            diff = ImageChops.difference(a, b).convert("L")
-            if ImageStat.Stat(diff).mean[0] > 6:
-                return True
-            if decision.action in {"tap", "swipe"}:
-                x = round(decision.x * (a.width - 1) / 1000)
-                y = round(decision.y * (a.height - 1) / 1000)
-                patch = diff.crop((x - 24, y - 24, x + 25, y + 25))
-                return ImageStat.Stat(patch).mean[0] > 4
-        return False
-
-
-def area(node: dict) -> int:
-    left, top, right, bottom = node["bounds"]
-    return (right - left) * (bottom - top)
 
 
 def ui_text(element: ET.Element) -> str:
@@ -109,14 +30,13 @@ def ui_text(element: ET.Element) -> str:
     return (element.get("text") or element.get("content-desc", "")).strip()
 
 
-def control_labels(element: ET.Element) -> list[str]:
+def control_labels(element: ET.Element) -> Iterator[str]:
     """Compose often puts a control's text on a zero-size child (e.g. Search)."""
-    text = ui_text(element)
-    labels = [text] if text else []
+    if text := ui_text(element):
+        yield text
     for child in element:
         if child.get("clickable") != "true":
-            labels.extend(control_labels(child))
-    return list(dict.fromkeys(labels))
+            yield from control_labels(child)
 
 
 def store_listing(group: ET.Element) -> dict | None:
@@ -137,7 +57,8 @@ def parse_ui(xml: bytes, size: tuple[int, int]) -> list[dict]:
     if start < 0 or end < start:
         raise DeviceError("UI hierarchy unavailable")
     root = ET.fromstring(xml[start:end + len(b"</hierarchy>")])
-    parents = {child: parent for parent in root.iter() for child in parent}
+    parents = {child: parent for parent in root.iter() for child in parent
+               if child.get("package") == PLAY_STORE}
     width, height = size
     nodes = []
     for element in root.iter("node"):
@@ -155,12 +76,19 @@ def parse_ui(xml: bytes, size: tuple[int, int]) -> list[dict]:
         if attrs.get("class") == "android.widget.EditText":
             flags.append("editable")
         extra = {}
-        if attrs.get("package") == PLAY_STORE and "clickable" in flags:
-            labels = control_labels(element)
+        parent = parents.get(element)
+        if parent is not None and "clickable" in flags:
+            labels = dict.fromkeys(control_labels(element))
             label = " | ".join(labels)
             if any(text.casefold() == "install" for text in labels):
-                extra["install"] = True
-                extra["listing"] = store_listing(parents[element])
+                extra = {"install": True, "listing": store_listing(parent)}
+        elif parent is not None and "\n" in label and not flags and not len(element):
+            # Keep the result's hit area separate from its Install button.
+            lines = [line.strip() for line in label.splitlines() if line.strip()]
+            if (len(lines) == 2 and parent.get("package") == PLAY_STORE
+                    and parent.get("clickable") == "true" and parent.get("enabled") != "false"):
+                extra["result_header"] = {"title": lines[0][:120], "publisher": lines[1][:120]}
+                flags.extend(["clickable", "via_parent"])
         if attrs.get("checkable") == "true":
             flags.append("checked" if attrs.get("checked") == "true" else "unchecked")
         if attrs.get("enabled") == "false":
@@ -177,10 +105,10 @@ def parse_ui(xml: bytes, size: tuple[int, int]) -> list[dict]:
     return nodes
 
 
+@dataclass
 class Android:
-    def __init__(self, adb: str, serial: str = ""):
-        self.adb = adb
-        self.serial = serial
+    adb: str
+    serial: str = ""
 
     def _run(self, *args: str, write: bool = False, timeout: int = 15,
              marker: bytes = b"") -> bytes:
@@ -209,20 +137,19 @@ class Android:
 
     def connect(self) -> None:
         if not self.serial:
-            for attempt in range(4):
-                lines = self._run("devices").decode(errors="replace").splitlines()
-                devices = [line.split() for line in lines if "\t" in line]
-                if len(devices) > 1:
-                    raise DeviceError("Multiple devices found. Set ADB_SERIAL in .env.")
-                if devices:
-                    self.serial = devices[0][0]
-                    break
-                if attempt < 3:
-                    time.sleep(2 ** attempt)
-            if not self.serial:
-                raise DeviceError("No Android device found. Check USB debugging and cable.")
+            self.serial = self._find_device()
         if self._device("get-state").strip() != b"device":
             raise DeviceError("Device is offline or unauthorized.")
+
+    def _find_device(self) -> str:
+        for delay in (0, 1, 2, 4):
+            time.sleep(delay)
+            devices = re.findall(rb"^(\S+)\t", self._run("devices"), re.MULTILINE)
+            if len(devices) > 1:
+                raise DeviceError("Multiple devices found. Set ADB_SERIAL in .env.")
+            if devices:
+                return devices[0].decode()
+        raise DeviceError("No Android device found. Check USB debugging and cable.")
 
     def _device(self, *args: str, **kwargs) -> bytes:
         if not self.serial:
@@ -234,9 +161,7 @@ class Android:
         if not user.isdecimal():
             raise DeviceError("Could not identify the current Android user.")
         data = self._device("shell", "pm", "list", "packages", "--user", user)
-        names = [line.removeprefix("package:").strip()
-                 for line in data.decode(errors="replace").splitlines()
-                 if line.startswith("package:")]
+        names = re.findall(r"^package:(\S+)", data.decode(errors="replace"), re.MULTILINE)
         if not names:
             raise DeviceError("Could not list installed packages.")
         return sorted(names)
@@ -250,8 +175,7 @@ class Android:
                           if line.startswith(package + "/")), "")
         if not re.fullmatch(r"[\w.]+/[\w.$]+", component):
             return "No launcher found for this package. Try package discovery."
-        result = self._device("shell", "am", "start", "--user", "current", "-W",
-                              *LAUNCHER, "-n", shlex.quote(component), write=True)
+        result = self._device(*START, *LAUNCHER, "-n", shlex.quote(component), write=True)
         if b"Status: ok" not in result:
             return "Launch was not confirmed. Inspect the screen."
         return "Launch reported OK. Check foreground app."
@@ -270,40 +194,50 @@ class Android:
 
     def observe(self) -> Screen:
         # Dump first so the final visual check happens just before input.
-        xml = None
         try:
             xml = self._device("exec-out", "uiautomator", "dump", "/dev/tty",
                                timeout=10, marker=b"</hierarchy>")
         except DeviceError:
             log.warning("UI dump unavailable. Using screenshot only.")
+            return self.screenshot()
         screen = self.screenshot()
         try:
-            if xml:
-                screen.nodes = parse_ui(xml, screen.size)
+            screen.nodes = parse_ui(xml, screen.size)
         except (DeviceError, ET.ParseError):
             log.warning("Invalid UI dump. Using screenshot only.")
         return screen
 
     def act(self, step: Decision, screen: Screen) -> str:
+        if step.action == "store_search":
+            # Search only. This intent never installs an app.
+            uri = "market://search?q=" + quote(step.text, safe="") + "&c=apps"
+            result = self._device(*START, "-a", "android.intent.action.VIEW", "-d", shlex.quote(uri),
+                                  "-p", PLAY_STORE, write=True)
+            if b"Status: ok" not in result:
+                return "Store search was not confirmed. Inspect the current screen."
+            return "Search submitted to Google Play. Check the exact title in the results."
         if step.action == "packages":
-            matches = [p for p in self.packages() if step.text.lower() in p.lower()]
+            query = step.text.lower()
+            matches = [p for p in self.packages() if query in p.lower()]
             return f"{len(matches)} matches. First 40: {matches[:40]}"
         if step.action == "launch":
             return self.launch(step.package)
         if step.action == "wait":
             time.sleep(1.5)
             return "Waited for screen to settle."
+        self._device("shell", "input", *self._input_args(step, screen), write=True)
+        return "Input dispatched. Verify effect on next screen."
+
+    @staticmethod
+    def _input_args(step: Decision, screen: Screen) -> list[str]:
         if step.action in {"tap", "swipe"}:
             coords = screen.pixel(step.x, step.y)
             if step.action == "swipe":
                 coords += (*screen.pixel(step.end_x, step.end_y), 400)
-            args = [step.action, *map(str, coords)]
-        elif step.action == "type":
+            return [step.action, *map(str, coords)]
+        if step.action == "type":
             # adb shell joins its arguments. Quote for the Android shell too.
-            args = ["text", shlex.quote(step.text.replace(" ", "%s"))]
-        elif step.action in {"back", "home", "enter"}:
-            args = ["keyevent", "KEYCODE_" + step.action.upper()]
-        else:
-            raise DeviceError("Unsupported input command.")
-        self._device("shell", "input", *args, write=True)
-        return "Input dispatched. Verify effect on next screen."
+            return ["text", shlex.quote(step.text.replace(" ", "%s"))]
+        if step.action in {"back", "home", "enter"}:
+            return ["keyevent", "KEYCODE_" + step.action.upper()]
+        raise DeviceError("Unsupported input command.")
