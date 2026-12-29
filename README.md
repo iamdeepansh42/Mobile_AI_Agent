@@ -1,153 +1,139 @@
-# Android terminal agent
+# Mobile AI Agent
 
-Give the agent one task in English. It observes the connected phone, asks
-Gemini for one structured decision, performs a validated ADB action and checks
-the next screen. It uses live UI positions and screenshots. There are no
-stored task sequences.
+An AI-powered Android automation agent that controls a physical Android device using natural-language instructions. It uses Gemini to understand tasks and analyze screenshots, and ADB to interact with the device.
 
-## Quick start on this Windows PC
+The agent makes decisions based on the current screen rather than predefined task sequences. Tested on an Honor 8X using Windows.
 
-Open PowerShell in `D:\Mobile_AI_Agent`. The workspace already has a Python
-3.11 virtual environment and an ignored `.env` with a blank key.
+## Key Features
 
-1. Connect the Honor 8X over USB, unlock it and authorize USB debugging.
-   Keep the display awake. Run the local diagnostic.
+- Natural-language Android automation
+- Multimodal reasoning using screenshots and UI hierarchy
+- Dynamic app launching, tapping, swiping and typing
+- Structured response validation using Pydantic
+- Human approval for sensitive or unrecognized actions
+- Retry mechanisms, action limits and final result verification
 
-   ```powershell
-   .\.venv\Scripts\python.exe main.py --check
-   ```
+## Tech Stack
 
-   This reads package names, screen dimensions and UI nodes locally. It
-   needs no API key and sends nothing to Gemini.
+| Technology | Purpose |
+| --- | --- |
+| Python 3.11 | Core application |
+| Google Gemini API | Multimodal reasoning and decision-making |
+| Android Debug Bridge (ADB) | Device interaction |
+| UI Automator | UI hierarchy extraction |
+| Pydantic | Structured output validation |
+| Pillow | Screenshot processing |
+| python-dotenv | Environment configuration |
+| unittest | Offline testing |
 
-2. Get a [Gemini API key](https://aistudio.google.com/apikey). Open
-   `.env` in a text editor and put the key after `GEMINI_API_KEY=`. Save the
-   file. Keep the key out of source code, shell commands and chat. The file
-   contains plaintext, so restrict access to your Windows account and keep it
-   out of shared folders. Existing environment variables take precedence.
+## Agent Workflow
 
-3. Hide private notifications and start with a non-sensitive task.
-
-   ```powershell
-   .\.venv\Scripts\python.exe main.py "Open Calculator and calculate 25 × 40."
-   ```
-
-   Omit the quoted argument to enter a task interactively. Supervise the
-   phone. Type `yes` in any capitalization only when the displayed action and target are correct.
-   Any other response stops the run. Ctrl+C also stops it. Completed actions
-   remain in effect.
-
-Other examples to run individually
-
-```powershell
-.\.venv\Scripts\python.exe main.py "Open Settings and check Bluetooth status."
-.\.venv\Scripts\python.exe main.py --max-actions 15 "Open Chrome and search for Python tutorials."
+```mermaid
+flowchart TD
+    A[User task] --> B[Observe screenshot and UI hierarchy]
+    B --> C[Gemini selects next action]
+    C --> D[Validate response and safety checks]
+    D --> E{Approval required?}
+    E -->|Yes| F[Request human approval]
+    F -->|Approved| G[Recheck screen and execute ADB action]
+    F -->|Declined| H[Stop]
+    E -->|No| G
+    G --> B
+    C -->|Proposed completion| I[Verify using fresh screen]
+    I -->|Verified| J[Return result]
+    I -->|Rejected| B
 ```
 
-The terminal reports success with the answer and supporting evidence, or
-failure with a reason. A zero exit code means the model verified the result.
-Review important results on the phone yourself.
+The agent sends a screenshot, up to 100 UI nodes and the last 12 attempts to Gemini. Coordinates are normalized to 0–1000 and converted to actual device pixels before execution. Screenshots are kept in memory rather than saved to disk.
 
-## Fresh installation
+## Project Structure
 
-For a new copy, install Python 3.11 and Android platform-tools, then run
-these commands from the project folder. Activation is optional.
+```text
+Mobile_AI_Agent/
+├── main.py           # CLI and human approval
+├── agent.py          # Agent loop, Gemini integration and guardrails
+├── tools.py          # ADB interaction and screen processing
+├── schemas.py        # Pydantic validation
+├── prompts.py        # Planning and verification prompts
+├── test_agent.py     # Offline unit tests
+├── requirements.txt  # Python dependencies
+├── .gitignore
+└── README.md
+```
+
+## Installation and Setup
+
+### 1. Prerequisites
+
+- Python 3.11
+- [Android Platform Tools](https://developer.android.com/tools/releases/platform-tools)
+- Android device with USB debugging enabled
+- [Gemini API key](https://aistudio.google.com/apikey)
+
+### 2. Clone and install dependencies
+
+Run the following in Windows PowerShell:
 
 ```powershell
+git clone https://github.com/iamdeepansh42/Mobile_AI_Agent.git
+cd Mobile_AI_Agent
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-if (-not (Test-Path .env)) { Copy-Item -LiteralPath .env.example -Destination .env }
+```
+
+### 3. Configure environment variables
+
+Create a `.env` file in the project directory with the following settings. Replace the API key and ADB path with your own values.
+
+```dotenv
+GEMINI_API_KEY=your_api_key
+GEMINI_MODEL=gemini-3.1-flash-lite
+ADB_PATH=C:/path/to/platform-tools/adb.exe
+ADB_SERIAL=
+MAX_ACTIONS=20
+```
+
+`ADB_SERIAL` is optional for a single connected device. Use a Gemini model available to your API key that supports image input and structured output. Keep `.env` private and never commit it to GitHub.
+
+### 4. Check device connectivity
+
+Connect and unlock your Android device, then authorize USB debugging.
+
+```powershell
 .\.venv\Scripts\python.exe main.py --check
 ```
 
-| Setting | Purpose |
-| --- | --- |
-| `GEMINI_API_KEY` | Required for live tasks only. |
-| `GEMINI_MODEL` | Defaults to [gemini-3.1-flash-lite](https://ai.google.dev/gemini-api/docs/models/gemini-3.1-flash-lite). Use a model available to your key with image input and structured JSON output. |
-| `ADB_PATH` | Defaults to the provided `C:\Users\DELL\Downloads\platform-tools-latest-windows\platform-tools\adb.exe`. |
-| `ADB_SERIAL` | Leave blank for a single device. Set a serial when multiple devices are attached. Each run stays on one serial. |
-| `MAX_ACTIONS` | Defaults to 20, allowed range 1–100. The command-line option overrides it. Waiting and package searches count. |
+This checks ADB connectivity, installed packages and screen information locally without calling Gemini.
 
-## How the loop works
+## Usage
 
-- **Observe.** `tools.py` streams PNG data from `screencap` and extracts a
-  compact hierarchy from UI Automator. It keeps the original dimensions and
-  resizes the image proportionally to at most 1560 pixels on its longest side.
-  The model and UI nodes use 0–1000 coordinates. A tap maps to
-  `round(x * (width - 1) / 1000)` and the analogous height calculation.
-  The agent rechecks the screen before input. For Play Store taps it checks
-  the control under the proposed point using Android bounds, labels, state
-  and a fresh crop of that control. Typing and Enter require the same focused
-  field. This allows unrelated banner changes while rejecting moved controls.
-  Other actions retain the full-screen visual check.
-- **Decide.** `agent.py` sends the task, current image, up to 100 UI nodes,
-  known installed example apps and the last 12 attempts to Gemini.
-  `prompts.py` defines the planning and verification instructions.
-  `schemas.py` validates the response with Pydantic before execution.
-- **Act.** The available tools are package search, launch, tap, swipe, type,
-  Enter, Back, Home and wait. The launcher activity is resolved at runtime.
-  Model output cannot specify an arbitrary shell command.
-- **Verify.** The next observation checks the previous expected effect.
-  A proposed completion triggers a separate Gemini request with a fresh
-  screenshot. A rejected answer goes back into history for replanning.
-  Verification can run after the last allowed action. A second limit of
-  `MAX_ACTIONS + 5` planning rounds bounds repeated stale or rejected results.
+```powershell
+.\.venv\Scripts\python.exe main.py "Open Calculator and calculate 25 * 40"
+```
 
-## Supervision and privacy
+Other examples (run individually):
 
-Live tasks send screen images, visible text, package matches and action
-history (including typed input) to Google. API usage can incur charges. The
-agent keeps screenshots and XML in memory. It logs action names and progress
-to the terminal. Approval prompts and final answers can contain private text.
+```powershell
+.\.venv\Scripts\python.exe main.py "Open Settings and check Bluetooth status"
+.\.venv\Scripts\python.exe main.py --max-actions 15 "Open Chrome and search for Python tutorials"
+```
 
-Only waits, package queries, Home, launching Calculator, Chrome, Settings or Play Store, and
-recognized Calculator keypad operations can run automatically. Any model
-sensitivity flag requires approval. Other inputs, including typing, Enter,
-swiping, Back, unknown taps and clearing the Calculator, require approval
-each time. Inspect the phone before agreeing. Screen matching and AI
-verification can make mistakes.
+The default action limit is 20, configurable from 1 to 100. The agent reports success with supporting evidence or failure with a reason. Type `yes` when an approval prompt appears only after checking the proposed action. Any other response or Ctrl+C stops the run.
 
-### Installing from Google Play
+## Safety and Limitations
 
-Run `python main.py "Open Google Play Store, search for Instagram and install Instagram"`
-from the activated virtual environment. Use the exact listing title in your
-request. Check the title and publisher on the phone before approving Install.
-The agent reads those labels from the English Play Store detail layout tested
-on the Honor 8X. It cannot authenticate the publisher. Inline promotional
-buttons and unrecognized layouts can be rejected. If the planner selects an
-unsafe or unrelated tap, the agent can propose a unique, enabled Search tab
-or search box from the current UI instead. Review that separate proposal.
-The agent rechecks the control after approval. If no safe replacement exists,
-the planner gets the reason for the skip. Three consecutive skips stop the run.
+- Live tasks send screenshots, visible UI text and recent action history to Gemini; API charges may apply.
+- Sensitive and unrecognized actions require approval. The agent checks for changed screens before executing inputs.
+- Detected password fields and recognized lock screens are withheld, but detection is not guaranteed.
+- Avoid banking, payments, credentials and private content. Review important results and app installation targets yourself.
+- UI layouts, device compatibility and model accuracy may affect execution. Testing on other devices is not confirmed.
 
-The agent withholds screens when the UI dump reports a password field or
-recognized lock screen. UI dumps can be incomplete or unavailable. A screenshot
-can expose information even if UI text was hidden. Avoid credentials, private
-messages, banking, payments and other sensitive workflows.
+## Testing
 
-## Troubleshooting and tests
+Run the offline test suite:
 
-- **Missing or offline device.** Check the cable, USB port, debugging prompt
-  and serial with the command below. Reconnect and run `--check` again.
+```powershell
+.\.venv\Scripts\python.exe -m unittest -v
+```
 
-  ```powershell
-  & 'C:\Users\DELL\Downloads\platform-tools-latest-windows\platform-tools\adb.exe' devices -l
-  ```
-
-- **Disconnects.** ADB reads retry up to three attempts, with a 15-second
-  timeout per attempt (10 seconds for UI dumps). Failed UI extraction falls
-  back to the screenshot. Uncertain writes stop the run to avoid duplicate
-  input. Inspect the current screen before starting again.
-- **Model errors.** Check the key, quota, network and model access. Gemini
-  requests have a 45-second timeout and up to three attempts for transient
-  errors or invalid JSON. An action can take several seconds.
-- **Text entry.** ADB typing accepts up to 200 printable ASCII characters per
-  action, excluding literal `%s`. Some keyboards or apps ignore input.
-  Protected screens and inaccessible controls can prevent completion.
-- **Tests.** Run the offline suite below. It uses simulated devices and a
-  mocked HTTP transport for the real Gemini SDK. Retry warnings in these
-  tests are expected. A live end-to-end task requires a configured key.
-
-  ```powershell
-  .\.venv\Scripts\python.exe -m unittest -v
-  ```
+The tests use simulated devices and mocked HTTP transport to check agent behavior, validation, retries and safety rules. Live testing requires a connected device and configured API key.
