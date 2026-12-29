@@ -1,4 +1,4 @@
-"""Decide, validate, approve, act and verify on a fresh screen."""
+# Controls the complete agent loop, including decision-making, safety checks, approvals, execution and result verification.
 
 import logging
 import re
@@ -6,7 +6,8 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-from calculator import CALCULATOR, calculator_key, calculator_state, is_keypad_tap, protect_input
+from calculator import (CALCULATOR, calculator_key, calculator_state, is_keypad_tap,
+                        local_step, protect_input, requested_expression)
 from prompts import Gemini, ModelError, requested_app
 from schemas import PLAY_STORE, SEARCH_LABELS, TAB_LABELS, Decision, Result, Screen
 from tools import Android
@@ -147,7 +148,7 @@ def prepare_step(task: str, step: Decision, screen: Screen, history: list,
 @dataclass
 class Agent:
     phone: Android
-    model: Gemini
+    model: Gemini | None
     approve: Callable[[Decision, Screen], bool]
     max_actions: int
 
@@ -167,6 +168,7 @@ class Agent:
     def run(self, task: str) -> Result:
         self.phone.connect()
         apps = sorted(KNOWN_APPS.intersection(self.phone.packages()))
+        expression = requested_expression(task)
         history = []
         actions = 0
         skipped = 0
@@ -176,7 +178,17 @@ class Agent:
             remaining = self.max_actions - actions
             log.info("Observed %dx%d, %d UI nodes. %d actions left.",
                      *screen.size, len(screen.nodes), remaining)
-            step = self.model.ask(task, screen, history, remaining, apps)
+            if screen.is_private():
+                raise ModelError("Lock screen or password field detected. Screen withheld.")
+            state = calculator_state(task, screen)
+            step = local_step(expression, screen, state, history, apps) if expression else None
+            if step and step.action == "done":
+                # This observation was captured after Equals. Both UI and arithmetic agree.
+                return Result(True, actions, f"{step.answer}\nEvidence: {step.observation}")
+            if step is None:
+                if self.model is None:
+                    raise ModelError("Local verification unavailable. Set GEMINI_API_KEY to use Gemini.")
+                step = self.model.ask(task, screen, history, remaining, apps)
             if step.action == "fail":
                 return Result(False, actions, step.answer)
             if step.action == "done":
@@ -192,7 +204,6 @@ class Agent:
             if not remaining:
                 return Result(False, actions, "Action limit reached without confirmation.")
 
-            state = calculator_state(task, screen) if step.action == "tap" else None
             step, reason = prepare_step(task, step, screen, history, state)
             key = calculator_key(screen, step)
             if not reason:

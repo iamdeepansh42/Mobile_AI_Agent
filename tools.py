@@ -1,5 +1,4 @@
-"""Small, bounded ADB tools. No model-generated shell commands."""
-
+# Connects Python to the Android device through ADB and performs actions like tapping, swiping, typing and opening apps.
 import io
 import logging
 import re

@@ -1,4 +1,4 @@
-"""Windows terminal entry point."""
+# Entry point of the project that takes user input, loads configurations, initializes Gemini and starts the agent.
 
 import argparse
 import json
@@ -12,6 +12,7 @@ from google import genai
 from google.genai import types
 
 from agent import KNOWN_APPS, Agent
+from calculator import requested_expression
 from prompts import Gemini, ModelError
 from schemas import Decision, Result, Screen
 from tools import Android, DeviceError
@@ -71,16 +72,23 @@ def main() -> int:
         print("Local check only. No data sent to Gemini.")
         return 0
 
-    key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not key:
-        raise ModelError("Set GEMINI_API_KEY in .env before running a task. Try --check locally.")
-    model = os.getenv("GEMINI_MODEL") or "gemini-3.1-flash-lite"
-    print("Gemini receives the task, screenshots, UI text, package matches and recent actions.")
+    print("When used, Gemini receives the task, screenshots, UI text and recent actions.")
     print("Unlock the phone, hide private content and supervise the run. Ctrl+C stops it.")
     task = (args.task if args.task is not None else input("Task: ")).strip()
     if not task:
         parser.error("Provide a nonempty task.")
-    options = types.HttpOptions(timeout=45_000, retry_options=types.HttpRetryOptions(attempts=1))
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    if requested_expression(task):
+        print("Calculator will use local controls and result verification when available.")
+        if not key:
+            return report(Agent(phone, None, approve, args.max_actions).run(task))
+    if not key:
+        raise ModelError("Set GEMINI_API_KEY in .env before running a task. Try --check locally.")
+    model = os.getenv("GEMINI_MODEL") or "gemini-3.1-flash-lite"
+    timeout = os.getenv("GEMINI_TIMEOUT_SECONDS", "20").strip()
+    if not timeout.isdecimal() or not 5 <= int(timeout) <= 120:
+        parser.error("GEMINI_TIMEOUT_SECONDS must be between 5 and 120")
+    options = types.HttpOptions(timeout=int(timeout) * 1000, retry_options=types.HttpRetryOptions(attempts=1))
     with genai.Client(api_key=key, http_options=options) as client:
         agent = Agent(phone, Gemini(client, model), approve, args.max_actions)
         return report(agent.run(task))

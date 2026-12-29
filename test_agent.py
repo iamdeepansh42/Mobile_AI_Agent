@@ -1,4 +1,4 @@
-"""Offline tests. No real API key, network connection or Android device needed."""
+# Tests agent functionality, safety, validation and error handling using simulated devices and mocked API responses.
 
 import io
 import json
@@ -14,7 +14,9 @@ from pydantic import ValidationError
 
 from agent import (Agent, CALCULATOR, Gemini, ModelError, Result, needs_approval,
                    requested_app, search_proposal, store_blocker, store_recovery)
-from calculator import calculator_key, calculator_state, protect_input, requested_expression
+from calculator import (calculator_key, calculator_state, protect_input,
+                        requested_expression, verified_answer)
+from prompts import screen_part
 from main import approve, report
 from schemas import Decision, Verdict
 from tools import PLAY_STORE, Android, DeviceError, Screen, parse_ui
@@ -33,7 +35,7 @@ def frame(color="white"):
 
 def calculator_frame(formula):
     screen = frame()
-    keys = ["op_clr", "digit_2", "digit_5", "op_mul", "digit_4", "digit_0", "eq"]
+    keys = ["op_clr", "digit_2", "digit_5", "op_mul", "digit_4", "digit_0", "eq", "op_add"]
     screen.nodes = [
         {"id": key, "label": key, "center": [100 * i, 500],
          "flags": ["clickable"], "package": CALCULATOR}
@@ -45,19 +47,100 @@ def calculator_frame(formula):
 
 
 class CalculatorTests(unittest.TestCase):
+    @patch("agent.time.sleep")
+    def test_mixed_operators_resume_without_clear_or_gemini(self, sleep):
+        phone, model, approve = Mock(), Mock(), Mock()
+        phone.packages.return_value = [CALCULATOR]
+        steps = ("2", "25", "25+", "25+2", "25+25", "25+25×", "25+25×2")
+        frames = [calculator_frame(formula) for formula in steps]
+        phone.observe.side_effect = [s for s in frames for _ in range(2)] + [calculator_frame("75")]
+        result = Agent(phone, model, approve, 7).run("Open Calculator and calculate 25 + 25 x 2")
+        self.assertTrue(result.success)
+        self.assertIn("75", result.message)
+        keys = [calculator_key(s, d) for d, s in (call.args for call in phone.act.call_args_list)]
+        self.assertEqual(keys, ["digit_5", "op_add", "digit_2", "digit_5", "op_mul", "digit_2", "eq"])
+        model.ask.assert_not_called()
+        approve.assert_not_called()
+
+    @patch("agent.time.sleep")
+    def test_local_addition_does_not_call_gemini(self, sleep):
+        phone, model, approve = Mock(), Mock(), Mock()
+        phone.packages.return_value = [CALCULATOR]
+        frames = [calculator_frame(value) for value in ("", "2", "25", "25+", "25+2", "25+25")]
+        phone.observe.side_effect = [s for s in frames for _ in range(2)] + [calculator_frame("50")]
+        result = Agent(phone, model, approve, 6).run("Open Calculator and calculate 25 + 25")
+        self.assertTrue(result.success)
+        self.assertIn("50", result.message)
+        self.assertEqual(result.actions, 6)
+        keys = [calculator_key(s, d) for d, s in (call.args for call in phone.act.call_args_list)]
+        self.assertEqual(keys, ["digit_2", "digit_5", "op_add", "digit_2", "digit_5", "eq"])
+        model.ask.assert_not_called()
+        approve.assert_not_called()
+
+    def test_local_clear_still_requires_approval(self):
+        phone, approve = Mock(), Mock(return_value=False)
+        phone.packages.return_value = [CALCULATOR]
+        phone.observe.return_value = calculator_frame("50")
+        result = Agent(phone, None, approve, 6).run("25+25")
+        self.assertFalse(result.success)
+        self.assertEqual(calculator_key(phone.observe.return_value, approve.call_args.args[0]), "op_clr")
+        phone.act.assert_not_called()
+
+    @patch("agent.time.sleep")
+    def test_offline_launch_and_verification_require_a_fresh_correct_result(self, sleep):
+        for value in ("50", "51"):
+            with self.subTest(value=value):
+                phone = Mock()
+                phone.packages.return_value = [CALCULATOR]
+                home = frame()
+                home.nodes = [{"package": "launcher", "flags": []}]
+                ready = calculator_frame("25+25")
+                phone.observe.side_effect = [home, ready, ready, calculator_frame(value)]
+                phone.screenshot.return_value = home
+                agent = Agent(phone, None, Mock(return_value=False), 2)
+                if value == "50":
+                    self.assertTrue(agent.run("25 + 25").success)
+                else:
+                    with self.assertRaises(ModelError):
+                        agent.run("25 + 25")
+                launch, equals = phone.act.call_args_list
+                self.assertEqual(launch.args[0].package, CALCULATOR)
+                self.assertEqual(calculator_key(ready, equals.args[0]), "eq")
+
+    def test_only_exact_visible_answers_are_verified_locally(self):
+        for expr, display, result, expected in [
+            ("25+25", "51", "", None), ("25+25", "5,0", "", None),
+            ("25+25", "25+25", "", None), ("25+25", "25+25", "50", "50"),
+            ("25*40", "1,000", "", "1,000"), ("2-5", "−3", "", "−3"),
+            ("0.1+0.2", "0.3", "", "0.3"), ("1/0", "0", "", None),
+            ("1/3", "0.33", "", None), ("2/4", "0.5", "", "0.5"),
+            ("25+25*2", "100", "", None), ("25+25*2", "25 + 25 × 2", "75", "75"),
+            ("40/5*2", "16", "", "16"), ("12-3-4", "5", "", "5"),
+            ("1-3*4+2", "−9", "", "−9"), ("1+2/0", "3", "", None),
+            ("0.1+0.2*3", "0.7", "", "0.7"),
+        ]:
+            with self.subTest(expr=expr, display=display):
+                state = {"formula": display, "result": result}
+                self.assertEqual(verified_answer(expr, state), expected)
+
     def test_recognizes_single_expression_only(self):
         for task, expression in [
             ("Open Calculator and calculate 25 × 40.", "25*40"),
             ("Compute 125 multiplied by 8", "125*8"),
             ("What is 22.5 divided by 3?", "22.5/3"),
             ("Calculate 12 − 9", "12-9"),
-            ("Calculate 4 + 4 + 4", None),
+            ("Calculate 4 + 4 + 4", "4+4+4"),
+            ("Open Calculator and calculate 25 + 25 x 2", "25+25*2"),
+            ("Calculate 12 divided by 3 plus 2 times 5", "12/3+2*5"),
+            ("Calculate 25 + 25 x", None), ("Calculate 25 + 2 5", None),
+            ("Calculate 2 ** 3", None),
             ("Search for 25 x 40 tiles", None),
         ]:
             self.assertEqual(requested_expression(task), expression)
 
+    @patch("agent.local_step", return_value=None)
     @patch("agent.time.sleep")
-    def test_repeated_clear_preserves_progress_until_verified(self, sleep):
+    def test_repeated_clear_preserves_progress_until_verified(self, sleep, local):
         phone, model, approve = Mock(), Mock(), Mock(return_value=True)
         phone.packages.return_value = [CALCULATOR]
         phone.act.return_value = "dispatched"
@@ -88,8 +171,8 @@ class CalculatorTests(unittest.TestCase):
     def test_changed_formula_cancels_replacement(self):
         phone, model, approve = Mock(), Mock(), Mock()
         phone.packages.return_value = [CALCULATOR]
-        phone.observe.side_effect = [calculator_frame("2"), calculator_frame("25"), calculator_frame("25")]
-        model.ask.side_effect = [decision("tap", x=100, y=500), decision("fail", answer="Stopped")]
+        phone.observe.side_effect = [calculator_frame("2"), calculator_frame("25"), frame()]
+        model.ask.return_value = decision("fail", answer="Stopped")
         result = Agent(phone, model, approve, 1).run("25 * 40")
         self.assertFalse(result.success)
         phone.act.assert_not_called()
@@ -374,6 +457,35 @@ class ToolTests(unittest.TestCase):
 
 
 class AgentTests(unittest.TestCase):
+    @patch("prompts.time.sleep")
+    def test_network_retries_are_bounded_and_preserve_error_type(self, sleep):
+        client = Mock()
+        generate = client.models.generate_content
+        generate.side_effect = httpx.ReadTimeout("sensitive request data")
+        with self.assertRaisesRegex(ModelError, "2 attempts.*ReadTimeout") as error:
+            Gemini(client, "test").ask("task", frame(), [], 1, [])
+        self.assertNotIn("sensitive", str(error.exception))
+        self.assertEqual(generate.call_count, 2)
+        sleep.assert_called_once_with(1)
+
+    @patch("prompts.time.sleep")
+    def test_transient_timeout_can_recover(self, sleep):
+        client = Mock()
+        generate = client.models.generate_content
+        generate.side_effect = [httpx.ConnectTimeout("test"), Mock(text=decision("home").model_dump_json())]
+        self.assertEqual(Gemini(client, "test").ask("task", frame(), [], 1, []).action, "home")
+        self.assertEqual(generate.call_count, 2)
+
+    def test_compact_upload_preserves_original_frame(self):
+        buf = io.BytesIO()
+        Image.effect_noise((720, 1560), 80).convert("RGB").save(buf, "PNG")
+        original = buf.getvalue()
+        first = screen_part(original).inline_data
+        retry = screen_part(original, compact=True).inline_data
+        self.assertLess(len(retry.data), len(first.data))
+        self.assertLess(len(first.data), len(original))
+        self.assertEqual(retry.mime_type, "image/jpeg")
+        self.assertEqual(Image.open(io.BytesIO(retry.data)).height, 1024)
     @patch("agent.time.sleep")
     def test_instagram_lite_recovery_stops_at_install_approval(self, sleep):
         dirty = store_frame(DIRTY_QUERY)

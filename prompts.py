@@ -1,5 +1,6 @@
-"""Gemini instructions, screen context and structured response handling."""
+# Sends instructions, screenshots, UI information and recent action history to Gemini and receives structured decisions.
 
+import io
 import json
 import logging
 import re
@@ -10,6 +11,7 @@ from functools import cache
 import httpx
 from google import genai
 from google.genai import errors, types
+from PIL import Image
 from pydantic import ValidationError
 
 from calculator import calculator_state
@@ -112,6 +114,19 @@ class ModelError(RuntimeError):
     pass
 
 
+def screen_part(png: bytes, *, compact: bool = False) -> types.Part:
+    """Keep detailed images locally. Reduce large uploads and retry payloads."""
+    if compact or len(png) > 300_000:
+        with Image.open(io.BytesIO(png)) as image:
+            edge = 1024 if compact else 1280
+            image.thumbnail((edge, edge))
+            output = io.BytesIO()
+            image.convert("RGB").save(output, "JPEG", quality=80 if compact else 90)
+            if output.tell() < len(png):
+                return types.Part.from_bytes(data=output.getvalue(), mime_type="image/jpeg")
+    return types.Part.from_bytes(data=png, mime_type="image/png")
+
+
 @cache
 def response_config(schema: type[Decision] | type[Verdict]) -> types.GenerateContentConfig:
     """Reuse the two static response formats. No phone or task data is cached."""
@@ -147,8 +162,10 @@ class Gemini:
         else:
             context.update(store_context(task, screen))
         config = response_config(schema)
-        image = types.Part.from_bytes(data=screen.png, mime_type="image/png")
-        for attempt in range(3):
+        image = screen_part(screen.png)
+        failures = []
+        for attempt in range(1, 4):
+            network_error = False
             try:
                 text = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
                 response = self.client.models.generate_content(
@@ -160,14 +177,22 @@ class Gemini:
                     "Return valid JSON with only arguments required by this action, "
                     "integer coordinates in 0..1000 and concise nonempty summaries."
                 )
-                reason = "Gemini returned an empty or invalid decision."
+                reason = "Gemini returned empty or invalid JSON."
             except errors.APIError as exc:
-                reason = f"Gemini API error {exc.code}. Check key, model and quota."
+                reason = f"Gemini API error {exc.code}."
                 if exc.code not in {408, 429, 500, 502, 503, 504}:
-                    raise ModelError(reason) from None
-            except (httpx.TransportError, TimeoutError, ConnectionError):
-                reason = "Gemini connection failed or timed out."
-            if attempt < 2:
-                log.warning("%s Retrying.", reason)
-                time.sleep(2 ** attempt)
-        raise ModelError(reason)
+                    raise ModelError(f"{reason} Check API key and model access.") from None
+                network_error = exc.code in {408, 504}
+            except (httpx.TransportError, TimeoutError, ConnectionError) as exc:
+                network_error = True
+                reason = f"Gemini network error ({type(exc).__name__})."
+            failures.append(reason)
+            if attempt == 3 or (network_error and attempt >= 2):
+                break
+            if network_error:
+                image = screen_part(screen.png, compact=True)
+            delay = 2 ** (attempt - 1)
+            log.warning("Attempt %d failed. %s Retrying in %ds.", attempt, reason, delay)
+            time.sleep(delay)
+        summary = " ".join(dict.fromkeys(failures))
+        raise ModelError(f"Gemini failed after {len(failures)} attempts. {summary}")

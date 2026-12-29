@@ -1,4 +1,4 @@
-"""Shared models for decisions, screen observations and task results."""
+# Defines data structures, validates AI-generated responses using Pydantic and handles screen-related checks.
 
 import io
 import re

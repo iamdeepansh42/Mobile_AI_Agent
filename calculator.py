@@ -1,7 +1,8 @@
-"""Protect partial Calculator input using the current Android UI hierarchy."""
+# Performs basic calculator tasks using local Python logic, protects existing input and verifies mathematical results without requiring Gemini.
 
 import logging
 import re
+from fractions import Fraction
 
 from schemas import Decision, Screen
 
@@ -10,10 +11,11 @@ CALCULATOR = "com.android.calculator2"
 SYMBOLS = str.maketrans({"×": "*", "÷": "/", "−": "-", "x": "*"})
 KEYS = {"+": "op_add", "-": "op_sub", "*": "op_mul", "/": "op_div", ".": "dec_point"}
 KEYPAD = re.compile(r"digit_[0-9]|op_(add|sub|div|mul|pct)|dec_point|eq")
+NUMBER = r"[0-9]+(?:\.[0-9]+)?"
 
 
 def requested_expression(task: str) -> str | None:
-    """Only infer an expression for an unambiguous, single basic calculation."""
+    """Accept one arithmetic expression, including chains of basic operations."""
     text = task.casefold().strip().rstrip(".?!").strip()
     for word, symbol in (("multiplied by", "*"), ("times", "*"), ("divided by", "/"),
                          ("plus", "+"), ("minus", "-")):
@@ -21,11 +23,17 @@ def requested_expression(task: str) -> str | None:
     match = re.fullmatch(
         r"(?:open (?:the )?calculator(?: app)?(?:,)?(?: and)?\s+)?"
         r"(?:(?:calculate|compute|what is)\s+)?"
-        r"([0-9]+(?:\.[0-9]+)?\s*[+*/×÷−x-]\s*[0-9]+(?:\.[0-9]+)?)", text
+        rf"({NUMBER}(?:\s*[+*/×÷−x-]\s*{NUMBER})+)", text
     )
     if match:
         return "".join(match[1].split()).translate(SYMBOLS)
     return None
+
+
+def button_center(screen: Screen, key: str) -> list[int] | None:
+    buttons = [n for n in screen.nodes if n["package"] == CALCULATOR and n["id"] == key
+               and "clickable" in n["flags"] and "disabled" not in n["flags"]]
+    return buttons[0]["center"] if len(buttons) == 1 else None
 
 
 def calculator_state(task: str, screen: Screen) -> dict | None:
@@ -44,10 +52,8 @@ def calculator_state(task: str, screen: Screen) -> dict | None:
     suffix = expression[len(formula):]
     key = "eq" if not suffix else KEYS.get(suffix[0], "digit_" + suffix[0])
     state.update(expression=expression, next_key=key)
-    buttons = [n for n in nodes if n["id"] == key and "clickable" in n["flags"]
-               and "disabled" not in n["flags"]]
-    if len(buttons) == 1:
-        state["center"] = buttons[0]["center"]
+    if center := button_center(screen, key):
+        state["center"] = center
     return state
 
 
@@ -65,6 +71,75 @@ def calculator_key(screen: Screen, step: Decision) -> str | None:
         if target and target["package"] == CALCULATOR:
             return target["id"]
     return None
+
+
+def calculate(expression: str) -> Fraction:
+    """Finish each product or quotient before adding it to the running total."""
+    parts = re.split(r"([+*/-])", expression)
+    total = Fraction(0)
+    term = Fraction(parts[0])
+    for symbol, value in zip(parts[1::2], parts[2::2], strict=True):
+        number = Fraction(value)
+        if symbol == "*":
+            term *= number
+        elif symbol == "/":
+            term /= number
+        else:
+            total += term
+            term = number if symbol == "+" else -number
+    return total + term
+
+
+def verified_answer(expression: str, state: dict) -> str | None:
+    """Compare the phone's displayed number with exact arithmetic, without eval."""
+    formula = "".join(state["formula"].split()).replace(",", "").translate(SYMBOLS)
+    # Some versions replace the formula after Equals. Others keep it above the result.
+    displayed = state["result"] if formula == expression else state["formula"]
+    number = displayed.strip().translate(SYMBOLS)
+    if not re.fullmatch(r"-?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?", number):
+        return None
+    try:
+        return displayed if Fraction(number.replace(",", "")) == calculate(expression) else None
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
+def local_step(expression: str, screen: Screen, state: dict | None,
+               history: list, apps: list[str]) -> Decision | None:
+    """Use the visible formula and live controls for one basic calculation step."""
+    if not state:
+        if not history and CALCULATOR in apps and screen.nodes:
+            return Decision(action="launch", package=CALCULATOR, sensitive=False,
+                            observation="Calculator is installed.", expected="Open Calculator.")
+        return None
+
+    last = history[-1] if history else {}
+    previous = last.get("display_before") or {}
+    if last.get("calculator_key") == "eq":
+        if previous.get("expression") != expression or previous.get("next_key") != "eq":
+            return None
+        answer = verified_answer(expression, state)
+        if answer is None:
+            return None
+        return Decision(action="done", answer=answer, sensitive=False,
+                        observation=f"Calculator displays {answer} after {expression} =",
+                        expected="Result matches the requested expression.")
+
+    key = state.get("next_key")
+    if key:
+        center = state.get("center")
+    elif not any("calculator_key" in entry for entry in history):
+        # Never erase a user's previous calculation without approval.
+        key = "op_clr"
+        center = button_center(screen, key)
+    else:
+        return None
+    if not center or previous.get("formula") == state["formula"]:
+        return None
+    step = Decision(action="tap", x=center[0], y=center[1], sensitive=key == "op_clr",
+                    observation="Read the current Calculator display.",
+                    expected="Clear existing input." if key == "op_clr" else f"Press {key}.")
+    return step if calculator_key(screen, step) == key else None
 
 
 def protect_input(step: Decision, screen: Screen, state: dict | None,

@@ -31,7 +31,7 @@ The agent makes decisions based on the current screen rather than predefined tas
 ```mermaid
 flowchart TD
     A[User task] --> B[Observe screenshot and UI hierarchy]
-    B --> C[Gemini selects next action]
+    B --> C[Local Calculator logic or Gemini selects next action]
     C --> D[Validate response and safety checks]
     D --> E{Approval required?}
     E -->|Yes| F[Request human approval]
@@ -44,7 +44,7 @@ flowchart TD
     I -->|Rejected| B
 ```
 
-The agent sends a screenshot, up to 100 UI nodes and the last 12 attempts to Gemini. Coordinates are normalized to 0–1000 and converted to actual device pixels before execution. Screenshots are kept in memory rather than saved to disk.
+When Gemini is needed, the agent sends a screenshot, up to 100 UI nodes and the last 12 attempts. Large screenshots are compressed for upload. Coordinates are normalized to 0–1000 and converted to actual device pixels before execution. Screenshots stay in memory.
 
 ## Project Structure
 
@@ -92,6 +92,7 @@ GEMINI_MODEL=gemini-3.1-flash-lite
 ADB_PATH=C:/path/to/platform-tools/adb.exe
 ADB_SERIAL=
 MAX_ACTIONS=20
+GEMINI_TIMEOUT_SECONDS=20
 ```
 
 `ADB_SERIAL` is optional for a single connected device. Use a Gemini model available to your API key that supports image input and structured output. Keep `.env` private and never commit it to GitHub.
@@ -110,12 +111,28 @@ This checks ADB connectivity, installed packages and screen information locally 
 
 ```powershell
 .\.venv\Scripts\python.exe main.py "Open Calculator and calculate 25 * 40"
+.\.venv\Scripts\python.exe main.py "Open Calculator and calculate 25 + 25 x 2"
 ```
 
-For simple two-number calculations, the agent checks the visible formula before each tap.
-It preserves matching partial input, finds the next key on the current keypad and logs its
-Android ID. Clearing unrelated input still requires approval. The agent reads and verifies
-the result on the phone. It does not evaluate the expression in Python.
+For expressions with multiple numbers, the agent can launch Calculator, resume
+from matching input and locate each key locally. It handles addition, subtraction,
+multiplication (`x`, `×`, `*`) and division (`÷`, `/`) with standard precedence.
+For example, `25 + 25 x 2` gives `75`. After Equals, it compares the displayed
+number with exact arithmetic in Python. Parentheses and powers require Gemini.
+Clearing old input still needs approval. This works without a key when the phone
+exposes the expected Calculator controls and a readable, exact answer.
+
+If a control or result is ambiguous (for example, a rounded division), the agent
+can ask Gemini when a key is configured. Without a key it stops if it cannot
+verify the result locally. Other tasks still need Gemini.
+
+### Gemini timeouts
+
+The optional `GEMINI_TIMEOUT_SECONDS` setting accepts 5–120 seconds per request
+and defaults to 20. A connection failure or timeout on the first attempt triggers
+one retry with a smaller image if possible. Invalid JSON and temporary API errors
+allow up to three total attempts. The terminal reports the failure type without
+logging credentials. Model retries never replay a phone action.
 
 Other examples (run individually):
 
@@ -128,7 +145,7 @@ The default action limit is 20, configurable from 1 to 100. The agent reports su
 
 ## Safety and Limitations
 
-- Live tasks send screenshots, visible UI text and recent action history to Gemini; API charges may apply.
+- Requests to Gemini include screenshots, visible UI text and recent action history. API charges may apply.
 - Sensitive and unrecognized actions require approval. The agent checks for changed screens before executing inputs.
 - Detected password fields and recognized lock screens are withheld, but detection is not guaranteed.
 - Avoid banking, payments, credentials and private content. Review important results and app installation targets yourself.
@@ -152,4 +169,4 @@ Run the offline test suite:
 .\.venv\Scripts\python.exe -m unittest -v
 ```
 
-The tests use simulated devices and mocked HTTP transport to check agent behavior, validation, retries and safety rules. Live testing requires a connected device and configured API key.
+The tests use simulated devices and mocked HTTP transport to check agent behavior, validation, retries and safety rules. Live phone tests require ADB. Live Gemini tests also require an API key.
